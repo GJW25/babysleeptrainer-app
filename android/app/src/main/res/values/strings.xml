@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">BabySleepTrainer</string>
+    <string name="title_activity_main">BabySleepTrainer</string>
+    <string name="package_name">com.gjw25.babysleeptrainer</string>
+    <string name="custom_url_scheme">com.gjw25.babysleeptrainer</string>
+</resources>
