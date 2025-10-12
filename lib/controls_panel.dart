@@ -1,9 +1,10 @@
 import 'package:flutter/material.dart';
 
-// This is a "dumb" UI widget. It just displays the controls.
 class ControlsPanel extends StatelessWidget {
   final double sensitivity;
   final ValueChanged<double> onSensitivityChanged;
+  final double playingVolume;
+  final ValueChanged<double> onPlayingVolumeChanged;
   final double playTime;
   final ValueChanged<double> onPlayTimeChanged;
   final bool oscillationEnabled;
@@ -19,6 +20,8 @@ class ControlsPanel extends StatelessWidget {
     super.key,
     required this.sensitivity,
     required this.onSensitivityChanged,
+    required this.playingVolume,
+    required this.onPlayingVolumeChanged,
     required this.playTime,
     required this.onPlayTimeChanged,
     required this.oscillationEnabled,
@@ -47,6 +50,15 @@ class ControlsPanel extends StatelessWidget {
               divisions: 99,
               displayValue: '${sensitivity.round()}%',
               onChanged: onSensitivityChanged,
+            ),
+            _buildSlider(
+              label: 'Playing Volume',
+              value: playingVolume,
+              min: 0,
+              max: 100,
+              divisions: 20,
+              displayValue: '${playingVolume.round()}%',
+              onChanged: onPlayingVolumeChanged,
             ),
             _buildSlider(
               label: 'Playing Time',

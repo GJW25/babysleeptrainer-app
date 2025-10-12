@@ -3,8 +3,8 @@ import 'dart:math';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:permission_handler/permission_handler.dart';
+import 'controls_panel.dart';
 
-// NEW: An enum to represent the app's state
 enum AppState { notListening, listening, activated, playing }
 
 void main() {
@@ -53,22 +53,24 @@ class _MyHomePageState extends State<MyHomePage> {
       MethodChannel('com.babysleeptrainer/wakelock');
   StreamSubscription? _micSubscription;
 
-  // --- NEW: State machine variables ---
   AppState _appState = AppState.notListening;
   Timer? _activationTimer;
   Timer? _playingTimer;
 
-  // --- Core logic variables ---
   int _detectedSoundLevel = 0;
   double _disturbanceLevel = 0.0;
+
+  // --- State for new algorithm ---
+  final List<int> _rawSamples = [];
   final List<double> _halfSecondAverages = [];
 
   // For debug canvas
   double _rawWeightedSum = 0.0;
-  double _sensitivityMultiplier = 1.0;
+  double _variableX = 0.1; // This is the 'x' you designed
 
-  // --- UI controls state ---
+  // --- UI Control State ---
   double _sensitivity = 50.0;
+  double _playingVolume = 80.0;
   double _playTime = 10.0;
   bool _oscillationEnabled = true;
   double _oscillationVolume = 75.0;
@@ -81,7 +83,17 @@ class _MyHomePageState extends State<MyHomePage> {
     super.dispose();
   }
 
-  // --- Microphone & Monitoring Logic ---
+  int _convertRmsToDisplayLevel(double rms) {
+    if (rms <= 0) return 0;
+    final double minLog = log(10);
+    final double maxLog = log(3500);
+    final double currentLog = log(rms.toDouble());
+    if (maxLog <= minLog) return 0;
+    final double normalized =
+        ((currentLog - minLog) / (maxLog - minLog)).clamp(0.0, 1.0);
+    return (normalized * 100).toInt();
+  }
+
   Future<void> _startMonitoring() async {
     final status = await Permission.microphone.request();
     if (status != PermissionStatus.granted) {
@@ -96,15 +108,26 @@ class _MyHomePageState extends State<MyHomePage> {
 
     _micSubscription = _audioChannel.receiveBroadcastStream().listen((rms) {
       if (mounted) {
-        // ... (Sound detection logic is unchanged)
+        final rawRms = rms as double;
+        final instantaneousLevel = _convertRmsToDisplayLevel(rawRms);
+
+        // --- UPDATED: 0.5 Second Smoothing Logic ---
+        _rawSamples.add(instantaneousLevel);
+        if (_rawSamples.length >= 2) {
+          final avg = _rawSamples.reduce((a, b) => a + b) / _rawSamples.length;
+          _rawSamples.clear();
+
+          setState(() {
+            _detectedSoundLevel =
+                avg.round(); // Update the display with the smoothed value
+          });
+
+          _collectAndCalculateDisturbance(avg);
+        }
       }
     });
 
-    if (mounted) {
-      setState(() {
-        _appState = AppState.listening;
-      });
-    }
+    if (mounted) setState(() => _appState = AppState.listening);
   }
 
   void _stopMonitoring() {
@@ -115,15 +138,18 @@ class _MyHomePageState extends State<MyHomePage> {
     }
 
     _micSubscription?.cancel();
-    _micSubscription = null;
     _activationTimer?.cancel();
     _playingTimer?.cancel();
+    _micSubscription = null;
+    _activationTimer = null;
+    _playingTimer = null;
 
     if (mounted) {
       setState(() {
         _appState = AppState.notListening;
         _detectedSoundLevel = 0;
         _disturbanceLevel = 0;
+        _rawSamples.clear();
         _halfSecondAverages.clear();
       });
     }
@@ -131,7 +157,7 @@ class _MyHomePageState extends State<MyHomePage> {
 
   void _collectAndCalculateDisturbance(double halfSecondAvg) {
     if (_halfSecondAverages.length >= 10) {
-      _halfSecondAverages.removeAt(0);
+      _halfSecondAverages.removeAt(0); // Remove the oldest
     }
     _halfSecondAverages.add(halfSecondAvg);
 
@@ -139,7 +165,6 @@ class _MyHomePageState extends State<MyHomePage> {
       _disturbanceLevel = _calculateDisturbanceLevel();
     });
 
-    // NEW: Check if disturbance triggers the state machine
     const double triggerLevel = 333.0;
     if ((_appState == AppState.listening || _appState == AppState.playing) &&
         _disturbanceLevel > triggerLevel) {
@@ -147,47 +172,56 @@ class _MyHomePageState extends State<MyHomePage> {
     }
   }
 
+  // --- NEW, DEFINITIVE DISTURBANCE ALGORITHM ---
   double _calculateDisturbanceLevel() {
-    // ... (This function is unchanged from the last working version)
-    return 0.0; // Placeholder
+    if (_halfSecondAverages.isEmpty) return 0;
+
+    // 1. Calculate the variable 'x' based on the sensitivity slider
+    final normalizedSlider =
+        (_sensitivity - 1) / 99.0; // Slider 1-100 -> 0.0-1.0
+    final double x =
+        0.1 + (normalizedSlider * (0.6 - 0.1)); // Maps 0-1 to 0.1-0.6
+    _variableX = x; // Store for debug canvas
+
+    // 2. Calculate the raw "sum product" with the new linear decay
+    double weightedSum = 0;
+    for (int i = 0; i < _halfSecondAverages.length; i++) {
+      // The weight now goes from 'x' (oldest) to '1' (newest)
+      final weight = x + (i / 9.0) * (1.0 - x);
+      weightedSum += _halfSecondAverages[i] * weight;
+    }
+    _rawWeightedSum = weightedSum; // Store for debug canvas
+
+    // 3. Scale the result to our 0-550 range.
+    // Theoretical max of weightedSum at x=0.6 is 800 (10 samples of 100 * avg weight of 0.8)
+    const double theoreticalMaxSum = 800.0;
+    const double maxDisturbanceScore = 550.0;
+    double scaledScore =
+        (weightedSum / theoreticalMaxSum) * maxDisturbanceScore;
+
+    return min(maxDisturbanceScore, scaledScore);
   }
 
-  // --- NEW: STATE MACHINE LOGIC ---
   void _triggerActivation() {
-    // This state is locked for 3 seconds and cannot be re-triggered.
     if (_appState == AppState.activated) return;
-
     print("STATE CHANGE: Activated");
-    _playingTimer?.cancel(); // Cancel any existing playing timer
-
-    setState(() {
-      _appState = AppState.activated;
-    });
-
-    // Start a 3-second timer to move to the 'Playing' state
+    _playingTimer?.cancel();
+    setState(() => _appState = AppState.activated);
     _activationTimer = Timer(const Duration(seconds: 3), _startPlaying);
   }
 
   void _startPlaying() {
     print("STATE CHANGE: Playing");
-    setState(() {
-      _appState = AppState.playing;
-    });
-
-    // Start a timer for the duration of the sound playback
+    setState(() => _appState = AppState.playing);
     final playDuration = Duration(seconds: (_playTime * 60).toInt());
     _playingTimer = Timer(playDuration, _returnToListening);
   }
 
   void _returnToListening() {
     print("STATE CHANGE: Returning to Listening");
-    // This is where the sound would fade out. For now, just change the state.
-    setState(() {
-      _appState = AppState.listening;
-    });
+    setState(() => _appState = AppState.listening);
   }
 
-  // Helper function to get a display-friendly name for the state
   String _getAppStateName() {
     switch (_appState) {
       case AppState.notListening:
@@ -208,102 +242,157 @@ class _MyHomePageState extends State<MyHomePage> {
 
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Baby Sleep Trainer'),
+        title: const Text('Baby Sleep Trainer', style: TextStyle(fontSize: 20)),
+        centerTitle: true,
         backgroundColor: const Color(0xFF333333),
       ),
-      body: SingleChildScrollView(
-        child: Padding(
-          padding: const EdgeInsets.all(20.0),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.center,
-            children: <Widget>[
-              ElevatedButton(
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: _appState != AppState.notListening
-                      ? Colors.red.shade700
-                      : const Color(0xFF00796B),
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 40, vertical: 15),
-                  minimumSize: const Size.fromHeight(50),
-                ),
-                onPressed: _appState != AppState.notListening
-                    ? _stopMonitoring
-                    : _startMonitoring,
-                child: Text(
-                  _appState != AppState.notListening
-                      ? 'Stop Monitoring'
-                      : 'Start Monitoring',
-                  style: const TextStyle(fontSize: 18, color: Colors.white),
-                ),
+      body: Padding(
+        padding: const EdgeInsets.all(20.0),
+        child: Column(
+          children: [
+            ElevatedButton(
+              style: ElevatedButton.styleFrom(
+                backgroundColor: _appState != AppState.notListening
+                    ? Colors.red.shade700
+                    : const Color(0xFF00796B),
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 40, vertical: 15),
+                minimumSize: const Size.fromHeight(50),
               ),
-              const SizedBox(height: 20),
-
-              // UPDATED: Replaced "Noise Disturbance" with the current state name
-              Text(_getAppStateName(),
-                  style: const TextStyle(
-                      fontSize: 40,
-                      color: Colors.white,
-                      fontWeight: FontWeight.bold)),
-              const SizedBox(height: 10),
-
-              Container(
-                width: 100,
-                height: 200,
-                decoration: BoxDecoration(
-                  color: const Color(0xFF333333),
-                  borderRadius: BorderRadius.circular(8),
-                  border: Border.all(color: Colors.grey.shade700),
-                ),
-                child: Stack(
-                  alignment: Alignment.bottomCenter,
-                  children: [
-                    // NEW: The static gradient fix
-                    ShaderMask(
-                      shaderCallback: (bounds) => const LinearGradient(
-                        colors: [
-                          Colors.red,
-                          Colors.orange,
-                          Colors.yellow,
-                          Colors.green
+              onPressed: _appState != AppState.notListening
+                  ? _stopMonitoring
+                  : _startMonitoring,
+              child: Text(
+                _appState != AppState.notListening ? 'Stop' : 'Start',
+                style: const TextStyle(fontSize: 18, color: Colors.white),
+              ),
+            ),
+            const SizedBox(height: 20),
+            Expanded(
+              child: SingleChildScrollView(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.center,
+                  children: <Widget>[
+                    Text(_getAppStateName(),
+                        style: const TextStyle(
+                            fontSize: 40,
+                            color: Colors.white,
+                            fontWeight: FontWeight.bold)),
+                    const SizedBox(height: 10),
+                    Container(
+                      width: 100,
+                      height: 200,
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF333333),
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(color: Colors.grey.shade700),
+                      ),
+                      child: Stack(
+                        alignment: Alignment.bottomCenter,
+                        children: [
+                          ShaderMask(
+                            shaderCallback: (Rect bounds) {
+                              return const LinearGradient(
+                                colors: [
+                                  Colors.green,
+                                  Colors.yellow,
+                                  Colors.orange,
+                                  Colors.red
+                                ],
+                                begin: Alignment.bottomCenter,
+                                end: Alignment.topCenter,
+                              ).createShader(
+                                  Rect.fromLTRB(0, 0, bounds.width, 200));
+                            },
+                            blendMode: BlendMode.srcIn,
+                            child: AnimatedContainer(
+                              duration: const Duration(milliseconds: 250),
+                              width: double.infinity,
+                              height: (200 * (_disturbanceLevel / maxLevel))
+                                  .clamp(0.0, 200.0),
+                              color: Colors.white,
+                            ),
+                          ),
+                          Positioned(
+                            bottom: 200 * (triggerLevel / maxLevel),
+                            child: Container(
+                              width: 100,
+                              height: 2,
+                              color: Colors.white,
+                            ),
+                          ),
                         ],
-                        stops: [0.0, 0.3, 0.6, 1.0],
-                        begin: Alignment.topCenter,
-                        end: Alignment.bottomCenter,
-                      ).createShader(bounds),
-                      child: AnimatedContainer(
-                        duration: const Duration(milliseconds: 250),
-                        width: double.infinity,
-                        height: (200 * (_disturbanceLevel / maxLevel))
-                            .clamp(0.0, 200.0),
-                        color: Colors.white,
                       ),
                     ),
-                    Positioned(
-                      bottom: 200 * (triggerLevel / maxLevel),
-                      child: Container(
-                        width: 100,
-                        height: 2,
-                        color: Colors.white,
-                      ),
+                    const SizedBox(height: 10),
+                    Text(
+                      'Detected Sound: ${_detectedSoundLevel.toStringAsFixed(0)}',
+                      style: const TextStyle(fontSize: 16, color: Colors.grey),
                     ),
+                    const SizedBox(height: 30),
+                    ControlsPanel(
+                      sensitivity: _sensitivity,
+                      onSensitivityChanged: (val) =>
+                          setState(() => _sensitivity = val),
+                      playingVolume: _playingVolume,
+                      onPlayingVolumeChanged: (val) =>
+                          setState(() => _playingVolume = val),
+                      playTime: _playTime,
+                      onPlayTimeChanged: (val) =>
+                          setState(() => _playTime = val),
+                      oscillationEnabled: _oscillationEnabled,
+                      onOscillationEnabledChanged: (val) =>
+                          setState(() => _oscillationEnabled = val),
+                      oscillationVolume: _oscillationVolume,
+                      onOscillationVolumeChanged: (val) =>
+                          setState(() => _oscillationVolume = val),
+                      oscillationPeriod: _oscillationPeriod,
+                      onOscillationPeriodChanged: (val) =>
+                          setState(() => _oscillationPeriod = val),
+                      screensaverEnabled: _screensaverEnabled,
+                      onScreensaverEnabledChanged: (val) =>
+                          setState(() => _screensaverEnabled = val),
+                    ),
+                    const SizedBox(height: 20),
+                    _buildDebugCanvas(),
                   ],
                 ),
               ),
-              const SizedBox(height: 10),
-              Text(
-                'Detected Sound: ${_detectedSoundLevel.toStringAsFixed(0)}',
-                style: const TextStyle(fontSize: 16, color: Colors.grey),
-              ),
-              const SizedBox(height: 30),
-
-              // --- The UI Controls are now in their own file ---
-              // ... Your ControlsPanel and DebugCanvas widgets ...
-            ],
-          ),
+            ),
+          ],
         ),
       ),
     );
   }
 
-  // --- Helper widgets for the UI are now in controls_panel.dart ---
+  Widget _buildDebugCanvas() {
+    return Container(
+      padding: const EdgeInsets.all(10),
+      decoration: BoxDecoration(
+          color: const Color(0xFF2a2a2a),
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(color: Colors.grey.shade700)),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text('Tuning Canvas',
+              style: TextStyle(
+                  color: Colors.white,
+                  fontWeight: FontWeight.bold,
+                  fontSize: 16)),
+          const SizedBox(height: 10),
+          Text(
+              'Variable \'x\' (Oldest Weight): ${_variableX.toStringAsFixed(2)}',
+              style: const TextStyle(color: Colors.white)),
+          Text('Raw Weighted Sum: ${_rawWeightedSum.toStringAsFixed(2)}',
+              style: const TextStyle(color: Colors.white)),
+          const Divider(color: Colors.grey),
+          Text(
+              'Final Disturbance Score: ${_disturbanceLevel.toStringAsFixed(2)} / 550',
+              style: const TextStyle(
+                  color: Colors.orangeAccent, fontWeight: FontWeight.bold)),
+        ],
+      ),
+    );
+  }
 }
